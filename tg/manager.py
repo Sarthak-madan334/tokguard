@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,18 +29,25 @@ def _git(root: Path, *args: str) -> str:
         top = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=root, stderr=subprocess.DEVNULL, text=True).strip()
         if not top or Path(top).resolve() != resolved:
             return ""
-        return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.DEVNULL, text=True).strip()
+        output = subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.DEVNULL).decode("utf-8", errors="surrogateescape")
+        return output if "-z" in args else output.strip()
     except (OSError, subprocess.CalledProcessError):
         return ""
 
 
-def _tracked_snapshot(root: Path) -> dict[str, str]:
-    files = _git(root, "ls-files").splitlines()
-    out = {}
-    for name in files:
+def _tracked_snapshot(root: Path, index: dict[str, list[str]] | None = None,
+                      known_hashes: dict[str, str] | None = None) -> dict[str, str]:
+    files = _git(root, "ls-files", "--stage", "-z").split("\0")
+    out = dict(known_hashes or {})
+    for entry in files:
+        metadata, separator, name = entry.partition("\t")
+        if not separator:
+            continue
+        if index is not None and name in index:
+            index[name].append(metadata)
         p = root / name
-        if p.is_file():
-            out[name] = hashlib.sha256(p.read_bytes()).hexdigest()
+        if name not in out and p.is_file():
+            out[name] = _file_sha(p)
     return out
 
 
@@ -52,7 +61,7 @@ def _fallback_snapshot(root: Path) -> dict[str, str]:
             path = base / name
             try:
                 rel = path.relative_to(root).as_posix()
-                result[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+                result[rel] = _file_sha(path)
             except OSError:
                 continue
     return result
@@ -63,21 +72,51 @@ def _status(root: Path) -> list[tuple[str, str]]:
     if not _git(root, "rev-parse", "--show-toplevel"):
         return rows
     try:
-        result = subprocess.check_output(["git", "status", "--porcelain=v1", "--untracked-files=all"], cwd=root, stderr=subprocess.DEVNULL, text=True)
+        result = subprocess.check_output(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=root, stderr=subprocess.DEVNULL).decode("utf-8", errors="surrogateescape")
     except (OSError, subprocess.CalledProcessError):
         return rows
-    for line in result.splitlines():
+    entries = iter(result.split("\0"))
+    for line in entries:
         if len(line) < 4:
             continue
         code, name = line[:2], line[3:]
-        if " -> " in name:
-            name = name.split(" -> ", 1)[1]
-        rows.append((code, name.replace("\\", "/")))
+        if "R" in code or "C" in code:
+            source = next(entries, None)  # NUL format puts the destination before the source.
+            if "R" in code and source:
+                rows.append((" D", source))
+        rows.append((code, name))
     return rows
 
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _file_sha(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(64 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _restore_bytes(root: Path, path: str, content: bytes) -> None:
+    target = root / path
+    if not target.parent.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"Cannot restore outside the repository: {path}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".tokguard-restore-", dir=target.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+        if target.is_file() and not target.is_symlink():
+            temporary.chmod(stat.S_IMODE(target.stat().st_mode))
+        os.replace(temporary, target)
+    finally:
+        if temporary.exists():
+            temporary.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            temporary.unlink()
 
 
 def lock_prompt(prompt: str, root: Path = Path("."), new: bool = False, announce: bool = True) -> Path:
@@ -113,17 +152,24 @@ def lock_prompt(prompt: str, root: Path = Path("."), new: bool = False, announce
     status = _status(root)
     dirty = [name for _, name in status]
     head = _git(root, "rev-parse", "HEAD")
-    snapshot = _tracked_snapshot(root) if head else _fallback_snapshot(root)
+    index = {name: [] for name in dirty} if head else {}
     dirty_content = {}
+    dirty_hashes = {}
     for name in dirty:
         source = root / name
         if source.is_file():
-            dirty_content[name] = base64.b64encode(source.read_bytes()).decode("ascii")
+            content = source.read_bytes()
+            dirty_content[name] = base64.b64encode(content).decode("ascii")
+            dirty_hashes[name] = _sha(content)
+            del content  # Keep raw backup buffers out of subsequent reads and JSON serialization.
+    snapshot = _tracked_snapshot(root, index=index, known_hashes=dirty_hashes) if head else _fallback_snapshot(root)
+    snapshot.update(dirty_hashes)
     data: dict[str, Any] = {"prompt": prompt, "sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                             "created_at": datetime.now(timezone.utc).isoformat(),
                             "baseline_head": head, "baseline_dirty": dirty,
                             "baseline_untracked": [name for code, name in status if "?" in code],
                             "baseline_snapshot": snapshot, "baseline_dirty_content": dirty_content,
+                            "baseline_index": index,
                             "immutable": True}
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     sidecar = state / "task.lock.sha256"
@@ -235,7 +281,7 @@ def _matches(path: str, patterns: list[str]) -> bool:
 
 def _baseline_bytes(root: Path, path: str, lock: dict[str, Any]) -> bytes | None:
     encoded = lock.get("baseline_dirty_content", {}).get(path)
-    if encoded:
+    if encoded is not None:
         try:
             return base64.b64decode(encoded)
         except (ValueError, TypeError):
@@ -294,23 +340,39 @@ def _step_file_paths(order: dict[str, Any]) -> set[str]:
 
 def check_drift(root: Path = Path("."), history: bool = True) -> dict[str, Any]:
     order, lock = _load_order(root), read_lock(root)
-    baseline = lock.get("baseline_snapshot", {})
-    now = _tracked_snapshot(root) if lock.get("baseline_head") else _fallback_snapshot(root)
+    baseline = dict(lock.get("baseline_snapshot", {}))
+    baseline_untracked = set(lock.get("baseline_untracked", []))
+    # Older snapshots omitted untracked hashes but saved their original bytes.
+    if "baseline_snapshot" in lock:
+        for name in baseline_untracked:
+            if name in baseline:
+                continue
+            encoded = lock.get("baseline_dirty_content", {}).get(name)
+            if encoded is not None:
+                baseline[name] = _sha(base64.b64decode(encoded))
+    baseline_index = lock.get("baseline_index", {})
+    current_index = {name: [] for name in baseline_index}
+    now = _tracked_snapshot(root, index=current_index) if lock.get("baseline_head") else _fallback_snapshot(root)
+    if lock.get("baseline_head"):
+        for name in baseline_untracked:
+            target = root / name
+            if name not in now and target.is_file():
+                now[name] = _file_sha(target)
     changed = {p for p in set(baseline) | set(now) if baseline.get(p) != now.get(p)}
+    changed.update(name for name, entries in baseline_index.items() if entries != current_index[name])
     baseline_dirty = {p.replace("\\", "/") for p in lock.get("baseline_dirty", [])}
-    base_untracked = set(lock.get("baseline_untracked", [])) | (baseline_dirty & set(_git(root, "ls-files").splitlines()))
     live_status = _status(root) if lock.get("baseline_head") else []
     current_untracked = {name for code, name in live_status if "?" in code}
-    changed.update(current_untracked - base_untracked - baseline_dirty)
+    changed.update(current_untracked - baseline.keys())
     # A tracked path already deleted before this task's baseline is still in
     # baseline_dirty; only pre-existing untracked files need this missing-file
     # check because they are not represented in the tracked snapshot.
-    changed.update(name for name in lock.get("baseline_untracked", []) if not (root / name).exists())
+    changed.update(name for name in baseline_untracked if not (root / name).exists())
     # Older locks do not have snapshots. Keep their pre-existing dirty paths out of the score.
-    if not baseline:
+    if "baseline_snapshot" not in lock:
         changed = set(_git(root, "diff", "--name-only", lock.get("baseline_head", "HEAD")).splitlines()) if lock.get("baseline_head") else set()
         changed -= baseline_dirty
-        changed.update(current_untracked - base_untracked - baseline_dirty)
+        changed.update(current_untracked - baseline_untracked - baseline_dirty)
     changed = sorted(changed)
     diff_lines, formatting_only, deleted = _diff_summary(root, changed, lock)
     reasons: list[str] = []
@@ -545,6 +607,28 @@ def revert_plan(root: Path = Path("."), execute: bool = False) -> int:
     lock = read_lock(root)
     baseline = lock.get("baseline_head") or "HEAD"
     for path in result["outside_scope"]:
+        if path in lock.get("baseline_dirty", []):
+            encoded = lock.get("baseline_dirty_content", {}).get(path)
+            if encoded is not None:
+                print(f"Restore saved baseline: {path}")
+                if execute:
+                    _restore_bytes(root, path, base64.b64decode(encoded))
+            elif "baseline_snapshot" in lock and path not in lock["baseline_snapshot"]:
+                print(f"Restore baseline deletion: {path}")
+                if execute:
+                    target = root / path
+                    if not target.parent.resolve().is_relative_to(root.resolve()):
+                        raise ValueError(f"Cannot restore outside the repository: {path}")
+                    target.unlink(missing_ok=True)
+            else:
+                raise ValueError(f"Cannot safely restore pre-existing edits without saved content: {path}")
+            entries = lock.get("baseline_index", {}).get(path)
+            if execute and entries is not None:
+                zero_oid = "0" * len(lock["baseline_head"])
+                records = [f"0 {zero_oid}\t{path}\0", *(f"{entry}\t{path}\0" for entry in entries)]
+                subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=root,
+                               input="".join(records).encode("utf-8", errors="surrogateescape"), check=True)
+            continue
         command = f'git checkout {baseline} -- "{path}"'
         print(command)
         if execute: subprocess.run(["git", "checkout", baseline, "--", path], cwd=root, check=False)

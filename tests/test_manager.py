@@ -175,6 +175,261 @@ def test_schema_validation_errors_are_specific(tmp_path, field, value, match):
         manager.submit_order(json.dumps(order), tmp_path)
 
 
+@pytest.mark.parametrize("name", ["README.md", "notes.txt"])
+@pytest.mark.parametrize("baseline", [b"user draft\n", b"", b"\x00\xffuser bytes"])
+def test_revert_preserves_preexisting_content(tmp_path, name, baseline):
+    git_repo(tmp_path)
+    target = tmp_path / name
+    target.write_bytes(baseline)
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    target.write_bytes(b"agent replacement\n")
+
+    assert name in manager.check_drift(tmp_path, history=False)["outside_scope"]
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert target.read_bytes() == baseline
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+
+def test_revert_preserves_preexisting_deletion(tmp_path):
+    git_repo(tmp_path)
+    target = tmp_path / "README.md"
+    target.unlink()
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+    target.write_text("agent recreated file\n", encoding="utf-8")
+
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not target.exists()
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_revert_preserves_preexisting_quoted_paths(tmp_path, tracked):
+    git_repo(tmp_path)
+    name = "draft notes-\u2603.txt"
+    target = tmp_path / name
+    if tracked:
+        target.write_bytes(b"committed\n")
+        subprocess.run(["git", "add", name], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", "add quoted path"], cwd=tmp_path, check=True)
+    target.write_bytes(b"user draft\n")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+    target.write_bytes(b"agent replacement\n")
+
+    assert name in manager.check_drift(tmp_path, history=False)["outside_scope"]
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert target.read_bytes() == b"user draft\n"
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+
+def test_current_untracked_snapshot_does_not_decode_backups(tmp_path, monkeypatch):
+    git_repo(tmp_path)
+    (tmp_path / "notes.txt").write_bytes(b"user draft\n")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+
+    def unexpected_decode(*args, **kwargs):
+        pytest.fail("Unchanged files with stored hashes must not decode backup contents")
+
+    monkeypatch.setattr(manager.base64, "b64decode", unexpected_decode)
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+
+def test_failed_restore_keeps_existing_file_and_cleans_temporary(tmp_path, monkeypatch):
+    git_repo(tmp_path)
+    target = tmp_path / "README.md"
+    target.write_bytes(b"user draft\n")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    target.write_bytes(b"agent replacement\n")
+
+    def failed_replace(*args):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(manager.os, "replace", failed_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        manager.revert_plan(tmp_path, execute=True)
+    assert target.read_bytes() == b"agent replacement\n"
+    assert not list(tmp_path.glob(".tokguard-restore-*"))
+
+
+def test_restore_replaces_symlink_without_overwriting_its_target(tmp_path):
+    git_repo(tmp_path)
+    target = tmp_path / "README.md"
+    target.write_bytes(b"user draft\n")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_bytes(b"outside content\n")
+    target.unlink()
+    try:
+        target.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable: {exc}")
+
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not target.is_symlink()
+    assert target.read_bytes() == b"user draft\n"
+    assert outside.read_bytes() == b"outside content\n"
+
+
+def test_staged_untracked_file_is_hashed_once(tmp_path, monkeypatch):
+    git_repo(tmp_path)
+    target = tmp_path / "notes.txt"
+    target.write_bytes(b"user draft\n")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    subprocess.run(["git", "add", "notes.txt"], cwd=tmp_path, check=True)
+    original_hash = manager._file_sha
+    reads = []
+
+    def recording_hash(path):
+        if path == target:
+            reads.append(path)
+        return original_hash(path)
+
+    monkeypatch.setattr(manager, "_file_sha", recording_hash)
+    assert "notes.txt" in manager.check_drift(tmp_path, history=False)["outside_scope"]
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("state", ["unstaged", "staged", "untracked"])
+@pytest.mark.parametrize("index_only", [False, True])
+def test_revert_restores_original_git_index(tmp_path, state, index_only):
+    git_repo(tmp_path)
+    name = "notes.txt" if state == "untracked" else "README.md"
+    target = tmp_path / name
+    target.write_bytes(b"user staged draft\n")
+    if state == "staged":
+        subprocess.run(["git", "add", name], cwd=tmp_path, check=True)
+    target.write_bytes(b"user working draft\n")
+    index_before = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=tmp_path)
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    target.write_bytes(b"agent replacement\n")
+    subprocess.run(["git", "add", name], cwd=tmp_path, check=True)
+    if index_only:
+        target.write_bytes(b"user working draft\n")
+
+    assert name in manager.check_drift(tmp_path, history=False)["outside_scope"]
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert target.read_bytes() == b"user working draft\n"
+    assert subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=tmp_path) == index_before
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+
+def test_status_handles_rename_and_following_untracked_path(tmp_path):
+    git_repo(tmp_path)
+    subprocess.run(["git", "mv", "README.md", "renamed notes.md"], cwd=tmp_path, check=True)
+    (tmp_path / "another draft.txt").write_bytes(b"draft\n")
+    rows = dict((name, code) for code, name in manager._status(tmp_path))
+    assert rows["renamed notes.md"] == "R "
+    assert rows["another draft.txt"] == "??"
+    assert rows["README.md"] == " D"
+
+
+def test_revert_preserves_preexisting_rename(tmp_path):
+    git_repo(tmp_path)
+    subprocess.run(["git", "mv", "README.md", "renamed notes.md"], cwd=tmp_path, check=True)
+    destination = tmp_path / "renamed notes.md"
+    original_content = destination.read_bytes()
+    original_index = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=tmp_path)
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    destination.write_bytes(b"agent changed destination\n")
+    (tmp_path / "README.md").write_bytes(b"agent recreated source\n")
+
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert destination.read_bytes() == original_content
+    assert not (tmp_path / "README.md").exists()
+    assert subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=tmp_path) == original_index
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+
+def test_lock_reuses_hashes_of_backed_up_files(tmp_path, monkeypatch):
+    git_repo(tmp_path)
+    target = tmp_path / "README.md"
+    target.write_bytes(b"user draft\n")
+    original_hash = manager._file_sha
+
+    def hash_without_rereading_backup(path):
+        if path == target:
+            pytest.fail("Dirty content is already in memory for its backup")
+        return original_hash(path)
+
+    monkeypatch.setattr(manager, "_file_sha", hash_without_rereading_backup)
+    manager.lock_prompt(PROMPT, tmp_path)
+    assert manager.read_lock(tmp_path)["baseline_snapshot"]["README.md"] == manager._sha(b"user draft\n")
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_snapshot_streams_large_files(tmp_path, monkeypatch, tracked):
+    git_repo(tmp_path)
+    target = tmp_path / "blob.bin"
+    content = bytes(range(256)) * 1025
+    target.write_bytes(content)
+    if tracked:
+        subprocess.run(["git", "add", "blob.bin"], cwd=tmp_path, check=True)
+
+    def unexpected_read_bytes(*args):
+        pytest.fail("Snapshot hashing must not load complete files into memory")
+
+    monkeypatch.setattr(Path, "read_bytes", unexpected_read_bytes)
+    snapshot = manager._tracked_snapshot(tmp_path) if tracked else manager._fallback_snapshot(tmp_path)
+    assert snapshot["blob.bin"] == manager._sha(content)
+
+
+@pytest.mark.parametrize("action", ["modify", "delete", "stage"])
+def test_preexisting_untracked_changes_are_detected(tmp_path, action):
+    git_repo(tmp_path)
+    target = tmp_path / "notes.txt"
+    target.write_text("user draft\n", encoding="utf-8")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+    if action == "delete":
+        target.unlink()
+    else:
+        target.write_text("changed draft\n", encoding="utf-8")
+        if action == "stage":
+            subprocess.run(["git", "add", "notes.txt"], cwd=tmp_path, check=True)
+
+    result = manager.check_drift(tmp_path, history=False)
+    assert "notes.txt" in result["outside_scope"]
+    assert result["diff_lines"] > 0
+
+
+def test_untracked_hashes_are_recovered_from_existing_locks(tmp_path, monkeypatch):
+    git_repo(tmp_path)
+    target = tmp_path / "notes.txt"
+    target.write_text("user draft\n", encoding="utf-8")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    old_lock = manager.read_lock(tmp_path)
+    old_lock["baseline_snapshot"].pop("notes.txt")
+    monkeypatch.setattr(manager, "read_lock", lambda root: old_lock)
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+    target.write_text("changed draft\n", encoding="utf-8")
+
+    assert "notes.txt" in manager.check_drift(tmp_path, history=False)["outside_scope"]
+
+
+def test_empty_baseline_detects_new_out_of_scope_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager, "_git", lambda root, *args: "")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    assert manager.read_lock(tmp_path)["baseline_snapshot"] == {}
+    (tmp_path / "outside.txt").write_text("new content\n", encoding="utf-8")
+
+    result = manager.check_drift(tmp_path, history=False)
+    assert "outside.txt" in result["outside_scope"]
+
+
 def test_dirty_git_baseline_is_recorded(tmp_path):
     git_repo(tmp_path)
     (tmp_path / "README.md").write_text("pre-existing edit\n", encoding="utf-8")
