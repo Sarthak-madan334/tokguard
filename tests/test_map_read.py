@@ -1,8 +1,12 @@
 """Unit tests for repo mapping, finding symbols, targeted reads and unchanged caching."""
 
+import errno
 import json
 import os
 from pathlib import Path
+
+import pytest
+
 import tg.map as map_module
 from tg.budget import estimate_tokens, save_config
 from tg.map import (
@@ -12,6 +16,37 @@ from tg.map import (
     read_symbol,
     extract_python_symbols,
 )
+
+
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except NotImplementedError as exc:
+        pytest.skip(f"Symlink creation is unavailable: {exc}")
+    except OSError as exc:
+        unavailable_errnos = {
+            errno.EACCES,
+            errno.EPERM,
+            getattr(errno, "ENOTSUP", errno.EPERM),
+            getattr(errno, "EOPNOTSUPP", errno.EPERM),
+        }
+        unavailable_winerrors = {1, 5, 1314}
+        if (
+            exc.errno not in unavailable_errnos
+            and getattr(exc, "winerror", None) not in unavailable_winerrors
+        ):
+            raise
+        pytest.skip(f"Symlink creation is unavailable: {exc}")
+
+
+def test_symlink_helper_does_not_skip_unrelated_os_errors(tmp_path, monkeypatch):
+    def already_exists(self, target):
+        raise FileExistsError("test path already exists")
+
+    monkeypatch.setattr(Path, "symlink_to", already_exists)
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        _symlink_or_skip(tmp_path / "link", tmp_path / "target")
 
 
 def test_extract_python_symbols():
@@ -263,7 +298,7 @@ def test_file_reads_and_find_context_respect_token_limit(tmp_path):
 def test_repository_tools_reject_symlinks_outside_root(tmp_path):
     outside = tmp_path.parent / f"{tmp_path.name}-outside.py"
     outside.write_text("def external_secret_marker():\n    pass\n", encoding="utf-8")
-    (tmp_path / "linked.py").symlink_to(outside)
+    _symlink_or_skip(tmp_path / "linked.py", outside)
 
     assert "outside repository root" in read_range("linked.py", 1, 2, root=tmp_path)
     assert "outside repository root" in read_symbol("linked.py", "external_secret_marker", root=tmp_path)
@@ -274,8 +309,8 @@ def test_repository_tools_reject_symlinks_outside_root(tmp_path):
 def test_repository_tools_allow_symlinks_inside_root(tmp_path):
     target = tmp_path / "target.txt"
     target.write_text("def internal_marker():\n    pass\n", encoding="utf-8")
-    (tmp_path / "linked.py").symlink_to(target)
-    (tmp_path / "range_link.py").symlink_to(target)
+    _symlink_or_skip(tmp_path / "linked.py", target)
+    _symlink_or_skip(tmp_path / "range_link.py", target)
 
     assert "internal_marker" in read_range("range_link.py", 1, 2, root=tmp_path)
     assert "internal_marker" in read_symbol("linked.py", "internal_marker", root=tmp_path)
