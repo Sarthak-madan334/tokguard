@@ -20,6 +20,7 @@ from tg.map import (
     DEFAULT_SCAN_BYTES,
     DEFAULT_SCAN_FILES,
     DEFAULT_SCAN_SECONDS,
+    RegexSearchTimeout,
     find_symbol,
     generate_repo_map,
     read_range,
@@ -193,15 +194,19 @@ def cmd_find(args: argparse.Namespace) -> int:
         print(guard_msg)
         return 1
 
-    res = find_symbol(
-        args.query,
-        max_results=args.max,
-        context=context,
-        offset=offset,
-        max_scan_files=scan_limits[0],
-        max_scan_bytes=scan_limits[1],
-        max_scan_seconds=scan_limits[2],
-    )
+    try:
+        res = find_symbol(
+            args.query,
+            max_results=args.max,
+            context=context,
+            offset=offset,
+            max_scan_files=scan_limits[0],
+            max_scan_bytes=scan_limits[1],
+            max_scan_seconds=scan_limits[2],
+        )
+    except RegexSearchTimeout as exc:
+        print(f"tg find: {exc}", file=sys.stderr)
+        return 2
     record_action(action_key, res)
     status = get_status_line(only_changes=True)
 

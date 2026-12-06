@@ -61,11 +61,11 @@ if (updateExitCode !== null) process.exit(updateExitCode);
 
 // Auto-check and install mcp package if missing
 try {
-  execSync(`"${pythonBin}" -c "import mcp"`, { stdio: 'ignore' });
+  execSync(`"${pythonBin}" -c "import mcp, regex"`, { stdio: 'ignore' });
 } catch (e) {
   try {
-    process.stderr.write('[tokguard] Installing required Python dependency (mcp)...\n');
-    execSync(`"${pythonBin}" -m pip install mcp --quiet`, { stdio: 'inherit' });
+    process.stderr.write('[tokguard] Installing required Python dependencies (mcp, regex)...\n');
+    execSync(`"${pythonBin}" -m pip install mcp regex --quiet`, { stdio: 'inherit' });
   } catch (err) {}
 }
 

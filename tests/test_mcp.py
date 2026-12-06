@@ -23,6 +23,16 @@ def test_mcp_map_and_find(tmp_path, monkeypatch):
     assert "[tg:" not in find_out
 
 
+def test_mcp_find_reports_regex_timeout(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    reset_session(tmp_path)
+    (tmp_path / "large.txt").write_text("a" * 10_000 + "!\n", encoding="utf-8")
+
+    output = mcp_find(r"(a+)+$")
+
+    assert "Error: Regex search timed out" in output
+
+
 def test_mcp_read_range_and_symbol(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     reset_session(tmp_path)
