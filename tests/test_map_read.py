@@ -3,7 +3,9 @@
 import json
 import os
 from pathlib import Path
+import pytest
 import tg.map as map_module
+from tg.cli import main as cli_main
 from tg.budget import estimate_tokens, save_config
 from tg.map import (
     generate_repo_map,
@@ -11,6 +13,7 @@ from tg.map import (
     read_range,
     read_symbol,
     extract_python_symbols,
+    RegexSearchTimeout,
 )
 
 
@@ -114,6 +117,27 @@ def test_find_symbol(tmp_path):
     result = find_symbol("calculate_tax", root=tmp_path)
     assert "service.py:1" in result
     assert "calculate_tax(amount)" in result
+
+
+def test_find_symbol_times_out_on_catastrophic_regex(tmp_path):
+    (tmp_path / "large.txt").write_text("a" * 10_000 + "!\n", encoding="utf-8")
+
+    with pytest.raises(RegexSearchTimeout, match="Regex search timed out"):
+        find_symbol(r"(a+)+$", root=tmp_path)
+
+
+def test_find_symbol_keeps_invalid_regex_literal_fallback(tmp_path):
+    (tmp_path / "literal.txt").write_text("a [ bracket\n", encoding="utf-8")
+
+    assert "literal.txt:1" in find_symbol("[", root=tmp_path)
+
+
+def test_cli_find_reports_regex_timeout(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "large.txt").write_text("a" * 10_000 + "!\n", encoding="utf-8")
+
+    assert cli_main(["find", r"(a+)+$"]) == 2
+    assert "tg find: Regex search timed out" in capsys.readouterr().err
 
 
 def test_find_symbol_compact_default_and_optional_context(tmp_path):

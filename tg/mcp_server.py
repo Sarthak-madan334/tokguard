@@ -21,6 +21,7 @@ from tg.map import (
     DEFAULT_SCAN_BYTES,
     DEFAULT_SCAN_FILES,
     DEFAULT_SCAN_SECONDS,
+    RegexSearchTimeout,
     find_symbol,
     generate_repo_map,
     read_range as map_read_range,
@@ -99,15 +100,18 @@ def find(
     if not allowed:
         return guard_msg or "BUDGET EXCEEDED"
 
-    res = find_symbol(
-        query,
-        max_results=max_results,
-        context=context,
-        offset=offset,
-        max_scan_files=max_scan_files,
-        max_scan_bytes=max_scan_bytes,
-        max_scan_seconds=max_scan_seconds,
-    )
+    try:
+        res = find_symbol(
+            query,
+            max_results=max_results,
+            context=context,
+            offset=offset,
+            max_scan_files=max_scan_files,
+            max_scan_bytes=max_scan_bytes,
+            max_scan_seconds=max_scan_seconds,
+        )
+    except RegexSearchTimeout as exc:
+        res = f"Error: {exc}"
     record_action(action_key, res)
     status = get_status_line(only_changes=True)
     return "\n".join(part for part in (guard_msg, res, status) if part)

@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+import regex as timeout_re
+
 from tg.budget import estimate_tokens, load_config, truncate_output
 
 DEFAULT_IGNORES = {
@@ -39,7 +41,12 @@ MAX_SCAN_FILE_BYTES = 1_000_000
 DEFAULT_SCAN_FILES = 1_000
 DEFAULT_SCAN_BYTES = 50_000_000
 DEFAULT_SCAN_SECONDS = 10.0
+REGEX_MATCH_TIMEOUT_SECONDS = 0.05
 SYMBOL_SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".go", ".rs", ".java"}
+
+
+class RegexSearchTimeout(ValueError):
+    """Raised when a search pattern exceeds its per-line execution budget."""
 
 REGEX_PATTERNS = {
     # JS/TS
@@ -371,9 +378,9 @@ def find_symbol(
     offset = max(0, offset)
     patterns = load_ignore_patterns(root)
     try:
-        regex = re.compile(query, re.IGNORECASE)
-    except re.error:
-        regex = re.compile(re.escape(query), re.IGNORECASE)
+        compiled_regex = timeout_re.compile(query, flags=timeout_re.IGNORECASE)
+    except timeout_re.error:
+        compiled_regex = timeout_re.compile(timeout_re.escape(query), flags=timeout_re.IGNORECASE)
 
     matches: List[str] = []
     seen_matches = 0
@@ -416,7 +423,13 @@ def find_symbol(
 
         lines = content.splitlines()
         for idx, line in enumerate(lines):
-            if regex.search(line):
+            try:
+                matched = compiled_regex.search(line, timeout=REGEX_MATCH_TIMEOUT_SECONDS)
+            except TimeoutError as exc:
+                raise RegexSearchTimeout(
+                    f"Regex search timed out after {REGEX_MATCH_TIMEOUT_SECONDS:.2f}s; simplify the pattern or search for literal text."
+                ) from exc
+            if matched:
                 if seen_matches < offset:
                     seen_matches += 1
                     continue
