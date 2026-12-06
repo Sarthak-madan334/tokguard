@@ -205,7 +205,9 @@ def cmd_find(args: argparse.Namespace) -> int:
             max_scan_seconds=scan_limits[2],
         )
     except RegexSearchTimeout as exc:
-        print(f"tg find: {exc}", file=sys.stderr)
+        res = f"Error: {exc}"
+        record_action(action_key, res)
+        print(f"tg find: {res}", file=sys.stderr)
         return 2
     record_action(action_key, res)
     status = get_status_line(only_changes=True)
