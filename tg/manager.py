@@ -36,7 +36,8 @@ def _git(root: Path, *args: str) -> str:
 
 
 def _tracked_snapshot(root: Path, index: dict[str, list[str]] | None = None,
-                      known_hashes: dict[str, str] | None = None) -> dict[str, str]:
+                      known_hashes: dict[str, str] | None = None,
+                      missing_paths: set[str] | None = None) -> dict[str, str]:
     files = _git(root, "ls-files", "--stage", "-z").split("\0")
     out = dict(known_hashes or {})
     for entry in files:
@@ -46,8 +47,11 @@ def _tracked_snapshot(root: Path, index: dict[str, list[str]] | None = None,
         if index is not None and name in index:
             index[name].append(metadata)
         p = root / name
-        if name not in out and p.is_file():
-            out[name] = _file_sha(p)
+        if name not in out:
+            if p.is_file():
+                out[name] = _file_sha(p)
+            elif missing_paths is not None:
+                missing_paths.add(name)
     return out
 
 
@@ -338,8 +342,7 @@ def _step_file_paths(order: dict[str, Any]) -> set[str]:
     return paths
 
 
-def check_drift(root: Path = Path("."), history: bool = True) -> dict[str, Any]:
-    order, lock = _load_order(root), read_lock(root)
+def _changed_paths(root: Path, lock: dict[str, Any]) -> list[str]:
     baseline = dict(lock.get("baseline_snapshot", {}))
     baseline_untracked = set(lock.get("baseline_untracked", []))
     # Older snapshots omitted untracked hashes but saved their original bytes.
@@ -352,7 +355,8 @@ def check_drift(root: Path = Path("."), history: bool = True) -> dict[str, Any]:
                 baseline[name] = _sha(base64.b64decode(encoded))
     baseline_index = lock.get("baseline_index", {})
     current_index = {name: [] for name in baseline_index}
-    now = _tracked_snapshot(root, index=current_index) if lock.get("baseline_head") else _fallback_snapshot(root)
+    missing_indexed: set[str] = set()
+    now = _tracked_snapshot(root, index=current_index, missing_paths=missing_indexed) if lock.get("baseline_head") else _fallback_snapshot(root)
     if lock.get("baseline_head"):
         for name in baseline_untracked:
             target = root / name
@@ -360,28 +364,39 @@ def check_drift(root: Path = Path("."), history: bool = True) -> dict[str, Any]:
                 now[name] = _file_sha(target)
     changed = {p for p in set(baseline) | set(now) if baseline.get(p) != now.get(p)}
     changed.update(name for name, entries in baseline_index.items() if entries != current_index[name])
-    baseline_dirty = {p.replace("\\", "/") for p in lock.get("baseline_dirty", [])}
+    baseline_dirty = set(lock.get("baseline_dirty", []))
+    missing_new = missing_indexed - baseline.keys() - baseline_dirty - baseline_untracked
+    if missing_new:
+        # Sparse/skip-worktree paths can also be absent. Only newly added index
+        # entries need removal when they have no working-tree file to hash.
+        added = set(_git(root, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "-z", lock["baseline_head"]).split("\0"))
+        changed.update(missing_new & added)
     live_status = _status(root) if lock.get("baseline_head") else []
     current_untracked = {name for code, name in live_status if "?" in code}
     changed.update(current_untracked - baseline.keys())
-    # A tracked path already deleted before this task's baseline is still in
-    # baseline_dirty; only pre-existing untracked files need this missing-file
-    # check because they are not represented in the tracked snapshot.
     changed.update(name for name in baseline_untracked if not (root / name).exists())
     # Older locks do not have snapshots. Keep their pre-existing dirty paths out of the score.
     if "baseline_snapshot" not in lock:
         changed = set(_git(root, "diff", "--name-only", lock.get("baseline_head", "HEAD")).splitlines()) if lock.get("baseline_head") else set()
         changed -= baseline_dirty
         changed.update(current_untracked - baseline_untracked - baseline_dirty)
-    changed = sorted(changed)
+    return sorted(changed)
+
+
+def _outside_scope_paths(order: dict[str, Any], changed: list[str]) -> list[str]:
+    # Expected step outputs are explicit scope, just like in_scope patterns.
+    patterns = [*order["in_scope"], *_step_file_paths(order)]
+    return [path for path in changed if not _matches(path, patterns)]
+
+
+def check_drift(root: Path = Path("."), history: bool = True) -> dict[str, Any]:
+    order, lock = _load_order(root), read_lock(root)
+    changed = _changed_paths(root, lock)
     diff_lines, formatting_only, deleted = _diff_summary(root, changed, lock)
     reasons: list[str] = []
     signals: dict[str, Any] = {}
     score = 0
-    # Paths named as expected outputs are explicit work-order scope too. Keep
-    # them aligned with the paths used by the recent-read drift check below.
-    scope_patterns = [*order["in_scope"], *_step_file_paths(order)]
-    outside = [p for p in changed if not _matches(p, scope_patterns)]
+    outside = _outside_scope_paths(order, changed)
     if outside:
         points = min(50, 30 + 5 * len(outside)); score += points
         signals["outside_scope"] = {"points": points, "files": outside}
@@ -447,7 +462,7 @@ def check_drift(root: Path = Path("."), history: bool = True) -> dict[str, Any]:
         reasons.append(f"plan steps expanded {len(step_changes)} time(s); review reasons")
     recent_unrelated = []
     expected_files = _step_file_paths(order)
-    known_paths = set(_git(root, "ls-files").splitlines()) | set(changed) | baseline_dirty
+    known_paths = set(_git(root, "ls-files", "-z").split("\0")) | set(changed) | set(lock.get("baseline_dirty", []))
     recent = task_history[-stall_calls:]
     for action in recent:
         touched = [p for p in known_paths if p and p in action]
@@ -600,14 +615,28 @@ def show_step(root: Path = Path(".")) -> None:
     else: print(f"All {len(order['steps'])} steps complete")
 
 
+def _remove_created_file(root: Path, path: str, has_git_baseline: bool) -> None:
+    target = root / path
+    if not target.parent.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"Cannot remove a file outside the repository: {path}")
+    if target.is_dir() and not target.is_symlink():
+        raise ValueError(f"Refusing to recursively remove a directory: {path}")
+    if has_git_baseline:
+        subprocess.run(["git", "--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "-f", "--", path],
+                       cwd=root, check=True)
+    target.unlink(missing_ok=True)
+
+
 def revert_plan(root: Path = Path("."), execute: bool = False) -> int:
-    result = check_drift(root, history=False)
-    if not result["outside_scope"]:
+    order, lock = _load_order(root), read_lock(root)
+    outside = _outside_scope_paths(order, _changed_paths(root, lock))
+    if not outside:
         print("No out-of-scope changes to revert."); return 0
-    lock = read_lock(root)
     baseline = lock.get("baseline_head") or "HEAD"
-    for path in result["outside_scope"]:
-        if path in lock.get("baseline_dirty", []):
+    dirty = set(lock.get("baseline_dirty", []))
+    untracked = set(lock.get("baseline_untracked", []))
+    for path in outside:
+        if path in dirty:
             encoded = lock.get("baseline_dirty_content", {}).get(path)
             if encoded is not None:
                 print(f"Restore saved baseline: {path}")
@@ -629,9 +658,27 @@ def revert_plan(root: Path = Path("."), execute: bool = False) -> int:
                 subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=root,
                                input="".join(records).encode("utf-8", errors="surrogateescape"), check=True)
             continue
-        command = f'git checkout {baseline} -- "{path}"'
+        if ("baseline_snapshot" in lock and path not in lock["baseline_snapshot"]
+                and path not in untracked):
+            print(f"Remove file created after baseline: {path}")
+            if execute:
+                _remove_created_file(root, path, bool(lock.get("baseline_head")))
+            continue
+        command = f'git --literal-pathspecs checkout {baseline} -- "{path}"'
         print(command)
-        if execute: subprocess.run(["git", "checkout", baseline, "--", path], cwd=root, check=False)
+        if execute:
+            subprocess.run(["git", "--literal-pathspecs", "checkout", baseline, "--", path], cwd=root, check=True)
+            expected = lock.get("baseline_snapshot", {}).get(path)
+            target = root / path
+            if expected and target.is_file() and _file_sha(target) != expected:
+                original = _baseline_bytes(root, path, lock)
+                if original is not None and _sha(original) == expected:
+                    _restore_bytes(root, path, original)
+    if execute:
+        remaining = _outside_scope_paths(order, _changed_paths(root, lock))
+        if remaining:
+            print("FAIL rollback: out-of-scope changes remain: " + ", ".join(remaining[:8]))
+            return 1
     return 0
 
 
@@ -669,7 +716,10 @@ def verify(root: Path = Path(".")) -> int:
             passed = False
         print(f"{'PASS' if passed else 'FAIL'} criterion: {item}")
         ok &= passed
-    drift = check_drift(root, history=False); print(f"{'PASS' if drift['score'] < 21 else 'FAIL'} drift: {drift['score']} {drift['level']}")
+    drift = check_drift(root, history=False)
+    drift_passed = drift["level"] == "ON TRACK"
+    print(f"{'PASS' if drift_passed else 'FAIL'} drift: {drift['score']} {drift['level']}")
+    ok &= drift_passed
     if drift["outside_scope"]:
         print("FAIL out-of-scope leftovers: " + ", ".join(drift["outside_scope"][:8]))
         ok = False

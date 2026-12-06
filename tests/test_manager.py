@@ -206,9 +206,9 @@ def test_revert_preserves_preexisting_deletion(tmp_path):
 
 
 @pytest.mark.parametrize("tracked", [False, True])
-def test_revert_preserves_preexisting_quoted_paths(tmp_path, tracked):
+@pytest.mark.parametrize("name", ["draft notes-\u2603.txt", " leading name.txt", "draft 'quoted' [notes].txt"])
+def test_revert_preserves_preexisting_quoted_paths(tmp_path, tracked, name):
     git_repo(tmp_path)
-    name = "draft notes-\u2603.txt"
     target = tmp_path / name
     if tracked:
         target.write_bytes(b"committed\n")
@@ -585,6 +585,550 @@ def test_steps_complete_in_order_and_step_add_requires_reason(tmp_path):
     assert order["steps"][-1]["id"] == "s4"
     assert "Review generated docs" in (tmp_path / ".tokguard" / "task.md").read_text(encoding="utf-8")
 
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_revert_removes_created_files_and_preserves_existing_untracked(tmp_path, staged):
+    git_repo(tmp_path)
+    existing = tmp_path / "user draft.txt"
+    existing.write_bytes(b"pre-existing draft\n")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    target = tmp_path / "new 'quoted' [notes].txt"
+    target.write_bytes(b"created after baseline\n")
+    if staged:
+        subprocess.run(["git", "add", target.name], cwd=tmp_path, check=True)
+    original_index = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=tmp_path)
+
+    assert manager.revert_plan(tmp_path, execute=False) == 0
+    assert target.exists()
+    assert subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=tmp_path) == original_index
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not target.exists()
+    assert existing.read_bytes() == b"pre-existing draft\n"
+    assert subprocess.run(["git", "ls-files", "--error-unmatch", "--", target.name], cwd=tmp_path, capture_output=True).returncode != 0
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+
+def test_revert_removes_created_files_without_git(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager, "_git", lambda root, *args: "")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    target = tmp_path / "new file.txt"
+    target.write_bytes(b"created after baseline\n")
+
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not target.exists()
+
+
+def test_revert_removes_new_index_entry_with_missing_working_file(tmp_path):
+    prepared_repo(tmp_path)
+    target = tmp_path / "new [staged] file.txt"
+    target.write_bytes(b"staged agent content\n")
+    subprocess.run(["git", "--literal-pathspecs", "add", "--", target.name], cwd=tmp_path, check=True)
+    target.unlink()
+
+    assert target.name in manager.check_drift(tmp_path, history=False)["outside_scope"]
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert subprocess.run(["git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--", target.name],
+                          cwd=tmp_path, capture_output=True).returncode != 0
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_revert_removes_created_files_and_preserves_existing_untracked(tmp_path, staged):
+    git_repo(tmp_path)
+    existing = tmp_path / "user draft.txt"
+    existing.write_bytes(b"pre-existing draft\n")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    target = tmp_path / "new 'quoted' [notes].txt"
+    target.write_bytes(b"created after baseline\n")
+    if staged:
+        subprocess.run(["git", "add", target.name], cwd=tmp_path, check=True)
+    original_index = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=tmp_path)
+
+    assert manager.revert_plan(tmp_path, execute=False) == 0
+    assert target.exists()
+    assert subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=tmp_path) == original_index
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not target.exists()
+    assert existing.read_bytes() == b"pre-existing draft\n"
+    assert subprocess.run(["git", "ls-files", "--error-unmatch", "--", target.name], cwd=tmp_path, capture_output=True).returncode != 0
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+
+def test_revert_removes_created_files_without_git(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager, "_git", lambda root, *args: "")
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    target = tmp_path / "new file.txt"
+    target.write_bytes(b"created after baseline\n")
+
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not target.exists()
+
+
+def test_revert_removes_new_index_entry_with_missing_working_file(tmp_path):
+    prepared_repo(tmp_path)
+    target = tmp_path / "new [staged] file.txt"
+    target.write_bytes(b"staged agent content\n")
+    subprocess.run(["git", "--literal-pathspecs", "add", "--", target.name], cwd=tmp_path, check=True)
+    target.unlink()
+
+    assert target.name in manager.check_drift(tmp_path, history=False)["outside_scope"]
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert subprocess.run(["git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--", target.name],
+                          cwd=tmp_path, capture_output=True).returncode != 0
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+
+
+def test_revert_does_not_build_detailed_diffs_and_loads_lock_once(tmp_path, monkeypatch):
+    prepared_repo(tmp_path)
+    original_content = (tmp_path / "README.md").read_bytes()
+    (tmp_path / "README.md").write_bytes(b"agent change\n")
+    original_read = manager.read_lock
+    lock_reads = []
+
+    def recording_read(root):
+        lock_reads.append(root)
+        return original_read(root)
+
+    def unexpected_diff(*args, **kwargs):
+        pytest.fail("Rollback only needs paths and hashes, not complete text diffs")
+
+    monkeypatch.setattr(manager, "read_lock", recording_read)
+    monkeypatch.setattr(manager, "_diff_summary", unexpected_diff)
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert (tmp_path / "README.md").read_bytes() == original_content
+    assert len(lock_reads) == 1
+
+
+@pytest.mark.parametrize("minor,level,code", [(10, "MINOR DRIFT", 1), (20, "ON TRACK", 0)])
+
+@pytest.mark.parametrize("minor,level,code", [(10, "MINOR DRIFT", 1), (20, "ON TRACK", 0)])
+def test_verify_honors_custom_drift_threshold(tmp_path, capsys, minor, level, code):
+    order = make_order()
+    order["verify_command"] = "git --version"
+    order["acceptance_criteria"] = ["file exists: README.md", "file exists: tg/core.py"]
+    order["max_diff_lines"] = 1
+    prepared_repo(tmp_path, order)
+    for step in order["steps"]:
+        manager.step_done(step["id"], tmp_path)
+    (tmp_path / ".tokguard" / "config.json").write_text(
+        json.dumps({"drift_thresholds": {"minor": minor, "major": 46, "off": 71}}), encoding="utf-8")
+    (tmp_path / "tg" / "core.py").write_text("VALUE = 10\nOTHER = 20\n", encoding="utf-8")
+    drift = manager.check_drift(tmp_path, history=False)
+    assert drift["score"] == 15
+    assert drift["level"] == level
+
+    assert manager.verify(tmp_path) == code
+    assert f"{'PASS' if code == 0 else 'FAIL'} drift: 15 {level}" in capsys.readouterr().out
+
+@pytest.mark.parametrize("minor,level,code", [(10, "MINOR DRIFT", 1), (20, "ON TRACK", 0)])
+def test_verify_honors_custom_drift_threshold(tmp_path, capsys, minor, level, code):
+    order = make_order()
+    order["verify_command"] = "git --version"
+    order["acceptance_criteria"] = ["file exists: README.md", "file exists: tg/core.py"]
+    order["max_diff_lines"] = 1
+    prepared_repo(tmp_path, order)
+    for step in order["steps"]:
+        manager.step_done(step["id"], tmp_path)
+    (tmp_path / ".tokguard" / "config.json").write_text(
+        json.dumps({"drift_thresholds": {"minor": minor, "major": 46, "off": 71}}), encoding="utf-8")
+    (tmp_path / "tg" / "core.py").write_text("VALUE = 10\nOTHER = 20\n", encoding="utf-8")
+    drift = manager.check_drift(tmp_path, history=False)
+    assert drift["score"] == 15
+    assert drift["level"] == level
+
+    assert manager.verify(tmp_path) == code
+    assert f"{'PASS' if code == 0 else 'FAIL'} drift: 15 {level}" in capsys.readouterr().out
+
+
+def test_missing_skip_worktree_file_is_not_a_new_index_entry(tmp_path):
+    git_repo(tmp_path)
+    subprocess.run(["git", "update-index", "--skip-worktree", "README.md"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").unlink()
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not (tmp_path / "README.md").exists()
+
+@pytest.mark.parametrize("minor,level,code", [(10, "MINOR DRIFT", 1), (20, "ON TRACK", 0)])
+def test_verify_honors_custom_drift_threshold(tmp_path, capsys, minor, level, code):
+    order = make_order()
+    order["verify_command"] = "git --version"
+    order["acceptance_criteria"] = ["file exists: README.md", "file exists: tg/core.py"]
+    order["max_diff_lines"] = 1
+    prepared_repo(tmp_path, order)
+    for step in order["steps"]:
+        manager.step_done(step["id"], tmp_path)
+    (tmp_path / ".tokguard" / "config.json").write_text(
+        json.dumps({"drift_thresholds": {"minor": minor, "major": 46, "off": 71}}), encoding="utf-8")
+    (tmp_path / "tg" / "core.py").write_text("VALUE = 10\nOTHER = 20\n", encoding="utf-8")
+    drift = manager.check_drift(tmp_path, history=False)
+    assert drift["score"] == 15
+    assert drift["level"] == level
+
+    assert manager.verify(tmp_path) == code
+    assert f"{'PASS' if code == 0 else 'FAIL'} drift: 15 {level}" in capsys.readouterr().out
+
+
+def test_missing_skip_worktree_file_is_not_a_new_index_entry(tmp_path):
+    git_repo(tmp_path)
+    subprocess.run(["git", "update-index", "--skip-worktree", "README.md"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").unlink()
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not (tmp_path / "README.md").exists()
+
+
+def test_removing_created_file_refuses_directory(tmp_path):
+    directory = tmp_path / "new directory"
+    directory.mkdir()
+    nested = directory / "keep.txt"
+    nested.write_bytes(b"must survive\n")
+
+    with pytest.raises(ValueError, match="recursively"):
+        manager._remove_created_file(tmp_path, directory.name, False)
+    assert nested.read_bytes() == b"must survive\n"
+
+@pytest.mark.parametrize("minor,level,code", [(10, "MINOR DRIFT", 1), (20, "ON TRACK", 0)])
+def test_verify_honors_custom_drift_threshold(tmp_path, capsys, minor, level, code):
+    order = make_order()
+    order["verify_command"] = "git --version"
+    order["acceptance_criteria"] = ["file exists: README.md", "file exists: tg/core.py"]
+    order["max_diff_lines"] = 1
+    prepared_repo(tmp_path, order)
+    for step in order["steps"]:
+        manager.step_done(step["id"], tmp_path)
+    (tmp_path / ".tokguard" / "config.json").write_text(
+        json.dumps({"drift_thresholds": {"minor": minor, "major": 46, "off": 71}}), encoding="utf-8")
+    (tmp_path / "tg" / "core.py").write_text("VALUE = 10\nOTHER = 20\n", encoding="utf-8")
+    drift = manager.check_drift(tmp_path, history=False)
+    assert drift["score"] == 15
+    assert drift["level"] == level
+
+    assert manager.verify(tmp_path) == code
+    assert f"{'PASS' if code == 0 else 'FAIL'} drift: 15 {level}" in capsys.readouterr().out
+
+
+def test_missing_skip_worktree_file_is_not_a_new_index_entry(tmp_path):
+    git_repo(tmp_path)
+    subprocess.run(["git", "update-index", "--skip-worktree", "README.md"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").unlink()
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not (tmp_path / "README.md").exists()
+
+
+def test_removing_created_file_refuses_directory(tmp_path):
+    directory = tmp_path / "new directory"
+    directory.mkdir()
+    nested = directory / "keep.txt"
+    nested.write_bytes(b"must survive\n")
+
+    with pytest.raises(ValueError, match="recursively"):
+        manager._remove_created_file(tmp_path, directory.name, False)
+    assert nested.read_bytes() == b"must survive\n"
+
+
+def test_removing_created_file_refuses_outside_root(tmp_path):
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_bytes(b"must survive\n")
+
+    with pytest.raises(ValueError, match="outside the repository"):
+        manager._remove_created_file(tmp_path, f"../{outside.name}", False)
+    assert outside.read_bytes() == b"must survive\n"
+
+@pytest.mark.parametrize("minor,level,code", [(10, "MINOR DRIFT", 1), (20, "ON TRACK", 0)])
+def test_verify_honors_custom_drift_threshold(tmp_path, capsys, minor, level, code):
+    order = make_order()
+    order["verify_command"] = "git --version"
+    order["acceptance_criteria"] = ["file exists: README.md", "file exists: tg/core.py"]
+    order["max_diff_lines"] = 1
+    prepared_repo(tmp_path, order)
+    for step in order["steps"]:
+        manager.step_done(step["id"], tmp_path)
+    (tmp_path / ".tokguard" / "config.json").write_text(
+        json.dumps({"drift_thresholds": {"minor": minor, "major": 46, "off": 71}}), encoding="utf-8")
+    (tmp_path / "tg" / "core.py").write_text("VALUE = 10\nOTHER = 20\n", encoding="utf-8")
+    drift = manager.check_drift(tmp_path, history=False)
+    assert drift["score"] == 15
+    assert drift["level"] == level
+
+    assert manager.verify(tmp_path) == code
+    assert f"{'PASS' if code == 0 else 'FAIL'} drift: 15 {level}" in capsys.readouterr().out
+
+
+def test_missing_skip_worktree_file_is_not_a_new_index_entry(tmp_path):
+    git_repo(tmp_path)
+    subprocess.run(["git", "update-index", "--skip-worktree", "README.md"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").unlink()
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not (tmp_path / "README.md").exists()
+
+
+def test_removing_created_file_refuses_directory(tmp_path):
+    directory = tmp_path / "new directory"
+    directory.mkdir()
+    nested = directory / "keep.txt"
+    nested.write_bytes(b"must survive\n")
+
+    with pytest.raises(ValueError, match="recursively"):
+        manager._remove_created_file(tmp_path, directory.name, False)
+    assert nested.read_bytes() == b"must survive\n"
+
+
+def test_removing_created_file_refuses_outside_root(tmp_path):
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_bytes(b"must survive\n")
+
+    with pytest.raises(ValueError, match="outside the repository"):
+        manager._remove_created_file(tmp_path, f"../{outside.name}", False)
+    assert outside.read_bytes() == b"must survive\n"
+
+
+def test_revert_checkout_treats_brackets_as_literal_filename(tmp_path):
+    git_repo(tmp_path)
+    literal = tmp_path / "draft [1].txt"
+    matching = tmp_path / "draft 1.txt"
+    literal.write_bytes(b"original literal\n")
+    matching.write_bytes(b"original match\n")
+    subprocess.run(["git", "add", "--all"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "add filename fixtures"], cwd=tmp_path, check=True)
+    literal_before, matching_before = literal.read_bytes(), matching.read_bytes()
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    literal.write_bytes(b"agent change\n")
+
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert literal.read_bytes() == literal_before
+    assert matching.read_bytes() == matching_before
+
+@pytest.mark.parametrize("minor,level,code", [(10, "MINOR DRIFT", 1), (20, "ON TRACK", 0)])
+def test_verify_honors_custom_drift_threshold(tmp_path, capsys, minor, level, code):
+    order = make_order()
+    order["verify_command"] = "git --version"
+    order["acceptance_criteria"] = ["file exists: README.md", "file exists: tg/core.py"]
+    order["max_diff_lines"] = 1
+    prepared_repo(tmp_path, order)
+    for step in order["steps"]:
+        manager.step_done(step["id"], tmp_path)
+    (tmp_path / ".tokguard" / "config.json").write_text(
+        json.dumps({"drift_thresholds": {"minor": minor, "major": 46, "off": 71}}), encoding="utf-8")
+    (tmp_path / "tg" / "core.py").write_text("VALUE = 10\nOTHER = 20\n", encoding="utf-8")
+    drift = manager.check_drift(tmp_path, history=False)
+    assert drift["score"] == 15
+    assert drift["level"] == level
+
+    assert manager.verify(tmp_path) == code
+    assert f"{'PASS' if code == 0 else 'FAIL'} drift: 15 {level}" in capsys.readouterr().out
+
+
+def test_missing_skip_worktree_file_is_not_a_new_index_entry(tmp_path):
+    git_repo(tmp_path)
+    subprocess.run(["git", "update-index", "--skip-worktree", "README.md"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").unlink()
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not (tmp_path / "README.md").exists()
+
+
+def test_removing_created_file_refuses_directory(tmp_path):
+    directory = tmp_path / "new directory"
+    directory.mkdir()
+    nested = directory / "keep.txt"
+    nested.write_bytes(b"must survive\n")
+
+    with pytest.raises(ValueError, match="recursively"):
+        manager._remove_created_file(tmp_path, directory.name, False)
+    assert nested.read_bytes() == b"must survive\n"
+
+
+def test_removing_created_file_refuses_outside_root(tmp_path):
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_bytes(b"must survive\n")
+
+    with pytest.raises(ValueError, match="outside the repository"):
+        manager._remove_created_file(tmp_path, f"../{outside.name}", False)
+    assert outside.read_bytes() == b"must survive\n"
+
+
+def test_revert_checkout_treats_brackets_as_literal_filename(tmp_path):
+    git_repo(tmp_path)
+    literal = tmp_path / "draft [1].txt"
+    matching = tmp_path / "draft 1.txt"
+    literal.write_bytes(b"original literal\n")
+    matching.write_bytes(b"original match\n")
+    subprocess.run(["git", "add", "--all"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "add filename fixtures"], cwd=tmp_path, check=True)
+    literal_before, matching_before = literal.read_bytes(), matching.read_bytes()
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    literal.write_bytes(b"agent change\n")
+
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert literal.read_bytes() == literal_before
+    assert matching.read_bytes() == matching_before
+
+
+def test_revert_does_not_ignore_git_checkout_failure(tmp_path, monkeypatch):
+    prepared_repo(tmp_path)
+    target = tmp_path / "README.md"
+    target.write_bytes(b"agent change\n")
+    original_run = manager.subprocess.run
+
+    def failed_checkout(args, **kwargs):
+        if "checkout" in args:
+            if kwargs.get("check"):
+                raise subprocess.CalledProcessError(1, args)
+            return subprocess.CompletedProcess(args, 1)
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(manager.subprocess, "run", failed_checkout)
+    with pytest.raises(subprocess.CalledProcessError):
+        manager.revert_plan(tmp_path, execute=True)
+    assert target.read_bytes() == b"agent change\n"
+
+@pytest.mark.parametrize("minor,level,code", [(10, "MINOR DRIFT", 1), (20, "ON TRACK", 0)])
+def test_verify_honors_custom_drift_threshold(tmp_path, capsys, minor, level, code):
+    order = make_order()
+    order["verify_command"] = "git --version"
+    order["acceptance_criteria"] = ["file exists: README.md", "file exists: tg/core.py"]
+    order["max_diff_lines"] = 1
+    prepared_repo(tmp_path, order)
+    for step in order["steps"]:
+        manager.step_done(step["id"], tmp_path)
+    (tmp_path / ".tokguard" / "config.json").write_text(
+        json.dumps({"drift_thresholds": {"minor": minor, "major": 46, "off": 71}}), encoding="utf-8")
+    (tmp_path / "tg" / "core.py").write_text("VALUE = 10\nOTHER = 20\n", encoding="utf-8")
+    drift = manager.check_drift(tmp_path, history=False)
+    assert drift["score"] == 15
+    assert drift["level"] == level
+
+    assert manager.verify(tmp_path) == code
+    assert f"{'PASS' if code == 0 else 'FAIL'} drift: 15 {level}" in capsys.readouterr().out
+
+
+def test_missing_skip_worktree_file_is_not_a_new_index_entry(tmp_path):
+    git_repo(tmp_path)
+    subprocess.run(["git", "update-index", "--skip-worktree", "README.md"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").unlink()
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert not (tmp_path / "README.md").exists()
+
+
+def test_removing_created_file_refuses_directory(tmp_path):
+    directory = tmp_path / "new directory"
+    directory.mkdir()
+    nested = directory / "keep.txt"
+    nested.write_bytes(b"must survive\n")
+
+    with pytest.raises(ValueError, match="recursively"):
+        manager._remove_created_file(tmp_path, directory.name, False)
+    assert nested.read_bytes() == b"must survive\n"
+
+
+def test_removing_created_file_refuses_outside_root(tmp_path):
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_bytes(b"must survive\n")
+
+    with pytest.raises(ValueError, match="outside the repository"):
+        manager._remove_created_file(tmp_path, f"../{outside.name}", False)
+    assert outside.read_bytes() == b"must survive\n"
+
+
+def test_revert_checkout_treats_brackets_as_literal_filename(tmp_path):
+    git_repo(tmp_path)
+    literal = tmp_path / "draft [1].txt"
+    matching = tmp_path / "draft 1.txt"
+    literal.write_bytes(b"original literal\n")
+    matching.write_bytes(b"original match\n")
+    subprocess.run(["git", "add", "--all"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "add filename fixtures"], cwd=tmp_path, check=True)
+    literal_before, matching_before = literal.read_bytes(), matching.read_bytes()
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    literal.write_bytes(b"agent change\n")
+
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert literal.read_bytes() == literal_before
+    assert matching.read_bytes() == matching_before
+
+
+def test_revert_does_not_ignore_git_checkout_failure(tmp_path, monkeypatch):
+    prepared_repo(tmp_path)
+    target = tmp_path / "README.md"
+    target.write_bytes(b"agent change\n")
+    original_run = manager.subprocess.run
+
+    def failed_checkout(args, **kwargs):
+        if "checkout" in args:
+            if kwargs.get("check"):
+                raise subprocess.CalledProcessError(1, args)
+            return subprocess.CompletedProcess(args, 1)
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(manager.subprocess, "run", failed_checkout)
+    with pytest.raises(subprocess.CalledProcessError):
+        manager.revert_plan(tmp_path, execute=True)
+    assert target.read_bytes() == b"agent change\n"
+
+
+def test_revert_reports_remaining_out_of_scope_files(tmp_path, monkeypatch, capsys):
+    prepared_repo(tmp_path)
+    (tmp_path / "README.md").write_bytes(b"agent change\n")
+    original_run = manager.subprocess.run
+
+    def checkout_without_restoring(args, **kwargs):
+        if "checkout" in args:
+            return subprocess.CompletedProcess(args, 0)
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(manager.subprocess, "run", checkout_without_restoring)
+    monkeypatch.setattr(manager, "_restore_bytes", lambda *args: None)
+
+    assert manager.revert_plan(tmp_path, execute=True) != 0
+    assert "FAIL" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("original", [b"baseline\n", b"baseline\r\n"])
+def test_revert_preserves_clean_file_line_endings(tmp_path, original):
+    git_repo(tmp_path)
+    target = tmp_path / "README.md"
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=tmp_path, check=True)
+    target.write_bytes(b"baseline\n")
+    subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-qm", "canonical LF baseline"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "core.autocrlf", "true"], cwd=tmp_path, check=True)
+    target.write_bytes(original)
+    subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True)
+    manager.lock_prompt(PROMPT, tmp_path)
+    manager.submit_order(json.dumps(make_order()), tmp_path)
+    assert "README.md" not in manager.read_lock(tmp_path)["baseline_dirty"]
+    target.write_bytes(b"agent change\n")
+
+    assert manager.revert_plan(tmp_path, execute=True) == 0
+    assert target.read_bytes() == original
+    assert manager.check_drift(tmp_path, history=False)["outside_scope"] == []
 
 def test_verify_runs_commands_and_checks_file_state(tmp_path, capsys):
     order = make_order()
